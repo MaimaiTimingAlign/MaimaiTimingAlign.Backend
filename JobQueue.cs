@@ -3,7 +3,7 @@ using System.Threading.Channels;
 
 namespace Backend;
 
-internal sealed class MediaJob(string kind, Func<Action<int>, CancellationToken, Task<AnalysisResult?>> work,
+internal sealed class MediaJob(string kind, string operationId, Func<Action<int>, CancellationToken, Task<AnalysisResult?>> work,
     string? temporaryFile, MediaStore store)
 {
     public Guid Id { get; } = Guid.NewGuid();
@@ -49,6 +49,7 @@ internal sealed class MediaJob(string kind, Func<Action<int>, CancellationToken,
                 progress = 100;
                 status = "succeeded";
             }
+            logger.LogInformation("Operation {OperationId}: {Kind} job {JobId} succeeded", operationId, kind, Id);
         }
         catch (Exception ex)
         {
@@ -57,7 +58,8 @@ internal sealed class MediaJob(string kind, Func<Action<int>, CancellationToken,
                 status = linked.IsCancellationRequested ? "cancelled" : "failed";
                 if (status == "failed") error = ex is MediaException ? ex.Message : "Media processing failed. See the server log.";
             }
-            if (!linked.IsCancellationRequested) logger.LogWarning(ex, "Media job {Id} failed", Id);
+            if (!linked.IsCancellationRequested) logger.LogWarning(ex, "Operation {OperationId}: {Kind} job {JobId} failed", operationId, kind, Id);
+            else logger.LogInformation("Operation {OperationId}: {Kind} job {JobId} was cancelled", operationId, kind, Id);
         }
         finally
         {
@@ -74,9 +76,9 @@ internal sealed class JobQueue(MediaStore store, ILogger<JobQueue> logger) : Bac
 
     public MediaJob? Find(Guid id) => jobs.GetValueOrDefault(id);
 
-    public IResult Submit(string kind, Func<Action<int>, CancellationToken, Task<AnalysisResult?>> work, string? temporaryFile = null)
+    public IResult Submit(string kind, string operationId, Func<Action<int>, CancellationToken, Task<AnalysisResult?>> work, string? temporaryFile = null)
     {
-        var job = new MediaJob(kind, work, temporaryFile, store);
+        var job = new MediaJob(kind, operationId, work, temporaryFile, store);
         jobs.TryAdd(job.Id, job);
         if (!queue.Writer.TryWrite(job))
         {
