@@ -1,0 +1,51 @@
+# .NET 9; ffmpeg and ffprobe on PATH (or configure Media:ffmpeg and Media:ffprobe).
+# Start: dotnet run --project backend. Files: Media:Directory (default: LocalApplicationData/MaimaiTimingAlign/media).
+@api = http://localhost:5236/api
+@videoId = 00000000-0000-0000-0000-000000000001
+@sourceId = 00000000-0000-0000-0000-000000000002
+@jobId = 00000000-0000-0000-0000-000000000003
+
+### Upload each file separately. Use the returned ids below.
+POST {{api}}/media?name=recording.mp4
+Content-Type: application/octet-stream
+
+< ./recording.mp4
+
+### Upload the clean track
+POST {{api}}/media?name=song.flac
+Content-Type: application/octet-stream
+
+< ./song.flac
+
+### Probe result; GET /media/{id}/file supports byte ranges for playback.
+GET {{api}}/media/{{videoId}}
+
+### Microseconds, [startUs, endUs); omitted bounds default to the media endpoints.
+# Algorithm: fingerprint | bands | combined. POST returns 202 with job id and Location.
+POST {{api}}/analyses
+Content-Type: application/json
+
+{"videoId":"{{videoId}}","sourceId":"{{sourceId}}","videoRange":{"startUs":30000000},"sourceRange":{"startUs":10000000,"endUs":110000000},"algorithm":"combined"}
+
+### Latest job state, progress, analysis candidates or export downloadUrl
+GET {{api}}/jobs/{{jobId}}
+
+### Cancel a queued/running analysis or export
+DELETE {{api}}/jobs/{{jobId}}
+
+### WAV preview. Checkpoint: early | late, or supply startUs on the recording timeline.
+# Use the analysis sourceRange and selected candidate's videoStartUs plus manual adjustment.
+# Response X-Video-Start-Us and X-Video-End-Us locate the preview on the recording.
+POST {{api}}/previews
+Content-Type: application/json
+
+{"mix":{"videoId":"{{videoId}}","sourceId":"{{sourceId}}","videoStartUs":200000000,"sourceRange":{"startUs":10000000,"endUs":110000000},"liveGain":0.5,"sourceGain":1},"checkpoint":"late","durationUs":8000000}
+
+### Confirm the same mix and export the full recording; 0 mutes a track inside the insertion.
+POST {{api}}/exports
+Content-Type: application/json
+
+{"confirmed":true,"mix":{"videoId":"{{videoId}}","sourceId":"{{sourceId}}","videoStartUs":200000000,"sourceRange":{"startUs":10000000,"endUs":110000000},"liveGain":0.5,"sourceGain":1}}
+
+### Download after the export job succeeds
+GET {{api}}/exports/{{jobId}}/file
