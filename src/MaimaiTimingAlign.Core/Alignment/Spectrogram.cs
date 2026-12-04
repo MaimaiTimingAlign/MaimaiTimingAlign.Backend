@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 
-namespace Backend;
+namespace MaimaiTimingAlign.Core;
 
 internal readonly record struct Spectrum(Vector4 Low, Vector4 Mid, Vector4 High, byte Peak1, byte Peak2)
 {

@@ -1,19 +1,19 @@
 using System.Globalization;
 
-namespace Backend;
+namespace MaimaiTimingAlign.Core;
 
-internal sealed record Placement(MediaInfo Video, MediaInfo Source, Interval SourceRange, Interval Insert,
+internal sealed record Placement(LocalMedia Video, LocalMedia Source, Interval SourceRange, Interval Insert,
     double LiveGain, double SourceGain);
 
-internal sealed class Mixer(MediaStore store, MediaTools tools)
+internal sealed class Mixer(MediaTools tools)
 {
-    public Placement Resolve(Mix? mix)
+    public static Placement Resolve(MixSettings mix)
     {
-        if (mix is null) throw new MediaException("Mix parameters are required.");
-        var video = store.Video(mix.VideoId);
-        var source = store.Get(mix.SourceId);
-        var range = Interval.Resolve(mix.SourceRange, source.DurationUs);
-        if (mix.VideoStartUs < 0 || mix.VideoStartUs > video.DurationUs - range.DurationUs)
+        var video = mix.Video;
+        var source = mix.Source;
+        video.RequireVideo();
+        var range = Interval.Resolve(mix.SourceRange, source.Info.DurationUs);
+        if (mix.VideoStartUs < 0 || mix.VideoStartUs > video.Info.DurationUs - range.DurationUs)
             throw new MediaException("The entire source selection must fit in the recording. Adjust the position or selection.");
         if (!double.IsFinite(mix.LiveGain) || !double.IsFinite(mix.SourceGain) ||
             mix.LiveGain is < 0 or > 16 || mix.SourceGain is < 0 or > 16)
@@ -21,17 +21,17 @@ internal sealed class Mixer(MediaStore store, MediaTools tools)
         return new(video, source, range, new(mix.VideoStartUs, mix.VideoStartUs + range.DurationUs), mix.LiveGain, mix.SourceGain);
     }
 
-    public static Interval PreviewWindow(Placement p, PreviewRequest request)
+    public static Interval PreviewWindow(Placement p, string checkpoint, long? startUs, long durationUs)
     {
-        if (request.DurationUs is <= 0 or > 30_000_000) throw new MediaException("Preview duration must be positive and at most 30 seconds.");
-        var start = request.StartUs ?? (request.Checkpoint switch
+        if (durationUs is <= 0 or > 30_000_000) throw new MediaException("Preview duration must be positive and at most 30 seconds.");
+        var start = startUs ?? (checkpoint switch
         {
             "early" => p.Insert.StartUs,
-            "late" => Math.Max(p.Insert.StartUs, p.Insert.EndUs - request.DurationUs),
+            "late" => Math.Max(p.Insert.StartUs, p.Insert.EndUs - durationUs),
             _ => throw new MediaException("Checkpoint must be early or late.")
         });
-        if (start < 0 || start >= p.Video.DurationUs) throw new MediaException("Preview starts outside the recording.");
-        return new(start, start + Math.Min(request.DurationUs, p.Video.DurationUs - start));
+        if (start < 0 || start >= p.Video.Info.DurationUs) throw new MediaException("Preview starts outside the recording.");
+        return new(start, start + Math.Min(durationUs, p.Video.Info.DurationUs - start));
     }
 
     // The input PTS is relative to container start, not the first decoded audio frame.
@@ -45,7 +45,7 @@ internal sealed class Mixer(MediaStore store, MediaTools tools)
 
     public async Task Render(Placement p, Interval window, bool preview, string path, Action<int> progress, CancellationToken token)
     {
-        var track = p.Video.Streams.Single(s => s.Index == p.Video.AudioIndex);
+        var track = p.Video.Info.Streams.Single(s => s.Index == p.Video.Info.AudioIndex);
         int[] rates = [7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000];
         int rate = rates.MinBy(r => Math.Abs(r - (track.SampleRate ?? 48000)));
         var format = $"aformat=sample_fmts=fltp:channel_layouts={Math.Clamp(track.Channels ?? 2, 1, 8)}c";
@@ -53,25 +53,25 @@ internal sealed class Mixer(MediaStore store, MediaTools tools)
         var end = Math.Min(p.Insert.EndUs, window.EndUs);
         var args = new List<string> { "-nostdin", "-v", "error", "-xerror", "-copyts", "-start_at_zero", "-y" };
         if (preview) args.AddRange(["-ss", MediaTools.Seconds(window.StartUs)]);
-        args.AddRange(MediaTools.Input(store.Input(p.Video.Id)));
-        var graph = $"[0:{p.Video.AudioIndex}]{Clip(window, rate)},{format}";
+        args.AddRange(MediaTools.Input(p.Video.Path));
+        var graph = $"[0:{p.Video.Info.AudioIndex}]{Clip(window, rate)},{format}";
         if (end > start)
         {
             long first = Samples(start - window.StartUs, rate);
             long last = Samples(end - window.StartUs, rate) - 1;
             var selected = new Interval(p.SourceRange.StartUs + start - p.Insert.StartUs, p.SourceRange.StartUs + end - p.Insert.StartUs);
-            args.AddRange(["-ss", MediaTools.Seconds(selected.StartUs), .. MediaTools.Input(store.Input(p.Source.Id))]);
+            args.AddRange(["-ss", MediaTools.Seconds(selected.StartUs), .. MediaTools.Input(p.Source.Path)]);
             // A memoryless soft knee prevents overload without changing gain outside the insertion
             // or requiring limiter preroll when previewing from the middle of the song.
             var inside = $"between(n,{first},{last})";
             var peak = "sgn(val(ch))*(0.9+0.1*tanh((abs(val(ch))-0.9)/0.1))";
             graph += $",aeval='val(ch)*if({inside},{p.LiveGain.ToString("R", CultureInfo.InvariantCulture)},1)':c=same[live];" +
-                $"[1:{p.Source.AudioIndex}]{Clip(selected, rate)},{format},volume={p.SourceGain.ToString("R", CultureInfo.InvariantCulture)}," +
+                $"[1:{p.Source.Info.AudioIndex}]{Clip(selected, rate)},{format},volume={p.SourceGain.ToString("R", CultureInfo.InvariantCulture)}," +
                 $"adelay={first}S:all=1[song];[live][song]amix=inputs=2:duration=first:normalize=0," +
                 $"aeval='if({inside}*gt(abs(val(ch)),0.9),{peak},val(ch))':c=same";
         }
         args.AddRange(["-filter_complex", graph + "[out]", "-map", "[out]"]);
-        if (!preview) args.AddRange(["-map", $"0:{p.Video.VideoIndex}"]);
+        if (!preview) args.AddRange(["-map", $"0:{p.Video.Info.VideoIndex}"]);
         args.AddRange(preview ? ["-c:a", "pcm_s24le"] : new[] { "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart" });
         args.AddRange(["-t", MediaTools.Seconds(window.DurationUs), "-progress", "pipe:1", "-nostats"]);
 

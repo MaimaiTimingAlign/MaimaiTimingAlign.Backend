@@ -5,10 +5,9 @@ var builder = WebApplication.CreateSlimBuilder(args);
 builder.Logging.ClearProviders();
 builder.Logging.AddProvider(new RollingFileLoggerProvider(Path.Combine(builder.Environment.ContentRootPath, "logs"), TimeSpan.FromDays(3)));
 builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.TypeInfoResolverChain.Insert(0, ApiJson.Default));
-builder.Services.AddSingleton<MediaTools>();
+builder.Services.AddSingleton(new MediaProcessor(builder.Configuration["Media:ffmpeg"] ?? "ffmpeg",
+    builder.Configuration["Media:ffprobe"] ?? "ffprobe"));
 builder.Services.AddSingleton<MediaStore>();
-builder.Services.AddSingleton<AlignmentService>();
-builder.Services.AddSingleton<Mixer>();
 builder.Services.AddSingleton<JobQueue>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<JobQueue>());
 
@@ -42,42 +41,40 @@ api.MapGet("/media/{id:guid}/file", (Guid id, MediaStore store) =>
     return Results.File(path, media.ContentType, enableRangeProcessing: true);
 });
 
-api.MapPost("/analyses", (AnalysisRequest request, AlignmentService service, JobQueue jobs, HttpContext http, ILoggerFactory loggerFactory) =>
+api.MapPost("/analyses", (AnalysisRequest request, MediaProcessor processor, MediaStore store, JobQueue jobs, HttpContext http, ILoggerFactory loggerFactory) =>
 {
-    var input = service.Resolve(request);
+    var input = new AnalysisSettings(store.Resolve(request.VideoId), store.Resolve(request.SourceId), request.VideoRange, request.SourceRange, request.Algorithm);
+    processor.Validate(input);
     var operationId = OperationId(http);
     loggerFactory.CreateLogger("Alignment").LogInformation("Operation {OperationId}: matching started for video {VideoId}, source {SourceId}, algorithm {Algorithm}", operationId, request.VideoId, request.SourceId, request.Algorithm);
-    return jobs.Submit("analysis", operationId, async (progress, token) => await service.Analyze(input, progress, token));
-});
-
-api.MapPost("/previews", async (PreviewRequest request, HttpContext http, Mixer mixer, MediaStore store, CancellationToken token) =>
-{
-    var placement = mixer.Resolve(request.Mix);
-    var window = Mixer.PreviewWindow(placement, request);
-    var path = store.Temp("wav");
-    try
+    return jobs.Submit("analysis", operationId, async (_, progress, token) =>
     {
-        await mixer.Render(placement, window, true, path, _ => { }, token);
-        http.Response.Headers["X-Video-Start-Us"] = window.StartUs.ToString();
-        http.Response.Headers["X-Video-End-Us"] = window.EndUs.ToString();
-        return Results.Stream(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
-            81920, FileOptions.Asynchronous | FileOptions.DeleteOnClose), "audio/wav");
-    }
-    catch { File.Delete(path); throw; }
+        var result = await processor.AnalyzeAsync(input, progress, token);
+        return new(request, result.VideoRange, result.SourceRange, result.Candidates, result.SelectedCandidateId, result.Diagnostic);
+    });
 });
 
-api.MapPost("/exports", (ExportRequest request, Mixer mixer, MediaStore store, JobQueue jobs, HttpContext http, ILoggerFactory loggerFactory) =>
+api.MapPost("/previews", async (PreviewRequest request, HttpContext http, MediaProcessor processor, MediaStore store, CancellationToken token) =>
+{
+    var preview = await processor.CreatePreviewAsync(store.Resolve(request.Mix), request.Checkpoint, request.StartUs, request.DurationUs, token);
+    http.Response.RegisterForDispose(preview);
+    http.Response.Headers["X-Video-Start-Us"] = preview.Window.StartUs.ToString();
+    http.Response.Headers["X-Video-End-Us"] = preview.Window.EndUs.ToString();
+    return Results.File(preview.Path, "audio/wav");
+});
+
+api.MapPost("/exports", (ExportRequest request, MediaProcessor processor, MediaStore store, JobQueue jobs, HttpContext http, ILoggerFactory loggerFactory) =>
 {
     if (!request.Confirmed) throw new MediaException("Confirm the placement before exporting.");
-    var placement = mixer.Resolve(request.Mix);
-    var temp = store.Temp("mp4");
+    var mix = store.Resolve(request.Mix);
+    processor.Validate(mix);
     var operationId = OperationId(http);
     loggerFactory.CreateLogger("Export").LogInformation("Operation {OperationId}: export started for video {VideoId}, source {SourceId}", operationId, request.Mix.VideoId, request.Mix.SourceId);
-    return jobs.Submit("export", operationId, async (progress, token) =>
+    return jobs.Submit("export", operationId, async (id, progress, token) =>
     {
-        await mixer.Render(placement, new(0, placement.Video.DurationUs), false, temp, progress, token);
+        await processor.ExportAsync(mix, store.Output(id), progress, token: token);
         return null;
-    }, temp);
+    });
 });
 api.MapGet("/exports/{id:guid}/file", (Guid id, MediaStore store) =>
     File.Exists(store.Output(id)) ? Results.File(store.Output(id), "video/mp4", "aligned.mp4", enableRangeProcessing: true) : Results.NotFound());

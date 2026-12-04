@@ -3,8 +3,7 @@ using System.Threading.Channels;
 
 namespace Backend;
 
-internal sealed class MediaJob(string kind, string operationId, Func<Action<int>, CancellationToken, Task<AnalysisResult?>> work,
-    string? temporaryFile, MediaStore store)
+internal sealed class MediaJob(string kind, string operationId, Func<Guid, Action<int>, CancellationToken, Task<AnalysisResult?>> work)
 {
     public Guid Id { get; } = Guid.NewGuid();
     private readonly object gate = new();
@@ -17,7 +16,7 @@ internal sealed class MediaJob(string kind, string operationId, Func<Action<int>
     public JobView Snapshot()
     {
         lock (gate) return new(Id, kind, status, progress, error, analysis,
-            temporaryFile != null && status == "succeeded" ? $"/api/exports/{Id}/file" : null);
+            kind == "export" && status == "succeeded" ? $"/api/exports/{Id}/file" : null);
     }
 
     public void Cancel()
@@ -40,11 +39,11 @@ internal sealed class MediaJob(string kind, string operationId, Func<Action<int>
                 linked.Token.ThrowIfCancellationRequested();
                 status = "running";
             }
-            var result = await work(value => { lock (gate) progress = Math.Clamp(value, progress, 99); }, linked.Token);
+            var result = await work(Id, value => { lock (gate) progress = Math.Clamp(value, progress, 99); }, linked.Token);
             lock (gate)
             {
-                linked.Token.ThrowIfCancellationRequested();
-                if (temporaryFile != null) File.Move(temporaryFile, store.Output(Id));
+                // A successful export has already committed its file in Core.
+                if (kind != "export") linked.Token.ThrowIfCancellationRequested();
                 analysis = result;
                 progress = 100;
                 status = "succeeded";
@@ -64,21 +63,20 @@ internal sealed class MediaJob(string kind, string operationId, Func<Action<int>
         finally
         {
             cancellation.Dispose();
-            if (temporaryFile != null) File.Delete(temporaryFile);
         }
     }
 }
 
-internal sealed class JobQueue(MediaStore store, ILogger<JobQueue> logger) : BackgroundService
+internal sealed class JobQueue(ILogger<JobQueue> logger) : BackgroundService
 {
     private readonly ConcurrentDictionary<Guid, MediaJob> jobs = new();
     private readonly Channel<MediaJob> queue = Channel.CreateBounded<MediaJob>(new BoundedChannelOptions(16) { SingleReader = true });
 
     public MediaJob? Find(Guid id) => jobs.GetValueOrDefault(id);
 
-    public IResult Submit(string kind, string operationId, Func<Action<int>, CancellationToken, Task<AnalysisResult?>> work, string? temporaryFile = null)
+    public IResult Submit(string kind, string operationId, Func<Guid, Action<int>, CancellationToken, Task<AnalysisResult?>> work)
     {
-        var job = new MediaJob(kind, operationId, work, temporaryFile, store);
+        var job = new MediaJob(kind, operationId, work);
         jobs.TryAdd(job.Id, job);
         if (!queue.Writer.TryWrite(job))
         {

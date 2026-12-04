@@ -1,4 +1,4 @@
-namespace Backend;
+namespace MaimaiTimingAlign.Core;
 
 internal readonly record struct Window(int Start, int Length);
 internal readonly record struct Evidence(Window Window, int Offset, float Strength, string Algorithm);

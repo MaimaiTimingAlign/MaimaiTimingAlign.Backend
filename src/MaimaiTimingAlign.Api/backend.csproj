@@ -9,6 +9,7 @@
     </PropertyGroup>
 
     <ItemGroup>
+        <ProjectReference Include="../MaimaiTimingAlign.Core/MaimaiTimingAlign.Core.csproj" />
         <PackageReference Include="Microsoft.DotNet.ILCompiler" Version="9.0.23" />
         <PackageReference Include="Microsoft.NET.ILLink.Tasks" Version="9.0.23" />
     </ItemGroup>

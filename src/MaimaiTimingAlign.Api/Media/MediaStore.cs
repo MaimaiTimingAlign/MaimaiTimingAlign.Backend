@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace Backend;
 
-internal sealed class MediaStore(IConfiguration config, MediaTools tools)
+internal sealed class MediaStore(IConfiguration config, MediaProcessor processor)
 {
     private readonly string root = Directory.CreateDirectory(config["Media:Directory"] ??
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MaimaiTimingAlign", "media")).FullName;
@@ -27,7 +27,7 @@ internal sealed class MediaStore(IConfiguration config, MediaTools tools)
         {
             await using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true))
                 await body.CopyToAsync(file, token);
-            var info = await tools.Probe(id, Path.GetFileName(name) ?? "media", path, token);
+            var info = (await processor.OpenMediaAsync(path, token, id, Path.GetFileName(name) ?? "media")).Info;
             await File.WriteAllBytesAsync(metadata, JsonSerializer.SerializeToUtf8Bytes(info, ApiJson.Default.MediaInfo), token);
             File.Move(metadata, Metadata(id));
             return info;
@@ -36,10 +36,11 @@ internal sealed class MediaStore(IConfiguration config, MediaTools tools)
         finally { File.Delete(metadata); }
     }
 
-    public MediaInfo Video(Guid id)
+    public LocalMedia Resolve(Guid id) => new(Input(id), Get(id));
+
+    public MixSettings Resolve(Mix? mix)
     {
-        var info = Get(id);
-        if (info.VideoIndex == null) throw new MediaException("Recording has no video track.");
-        return info;
+        if (mix is null) throw new MediaException("Mix parameters are required.");
+        return new(Resolve(mix.VideoId), Resolve(mix.SourceId), mix.VideoStartUs, mix.SourceRange, mix.LiveGain, mix.SourceGain);
     }
 }

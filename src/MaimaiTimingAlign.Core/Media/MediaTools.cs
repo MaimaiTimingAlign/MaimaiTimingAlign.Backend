@@ -3,9 +3,9 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 
-namespace Backend;
+namespace MaimaiTimingAlign.Core;
 
-internal sealed class MediaTools(IConfiguration config)
+internal sealed class MediaTools(string ffmpeg, string ffprobe)
 {
     // Only accept standalone media containers; uploaded playlists must not open other files.
     public static string[] Input(string path) => ["-protocol_whitelist", "file", "-format_whitelist",
@@ -17,7 +17,7 @@ internal sealed class MediaTools(IConfiguration config)
         CancellationToken token)
     {
         var tool = probe ? "ffprobe" : "ffmpeg";
-        var start = new ProcessStartInfo(config[$"Media:{tool}"] ?? tool)
+        var start = new ProcessStartInfo(probe ? ffprobe : ffmpeg)
         {
             UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
             CreateNoWindow = true

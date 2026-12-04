@@ -1,25 +1,24 @@
-namespace Backend;
+namespace MaimaiTimingAlign.Core;
 
-internal sealed record AnalysisInput(AnalysisRequest Request, MediaInfo Video, MediaInfo Source,
+internal sealed record AnalysisInput(string Algorithm, LocalMedia Video, LocalMedia Source,
     Interval SearchRange, Interval SongRange);
 
-internal sealed class AlignmentService(MediaStore store, MediaTools tools)
+internal sealed class AlignmentService(MediaTools tools)
 {
-    public AnalysisInput Resolve(AnalysisRequest request)
+    public static AnalysisInput Resolve(AnalysisSettings request)
     {
         if (request.Algorithm is not ("bands" or "fingerprint" or "combined"))
             throw new MediaException("Algorithm must be fingerprint, bands, or combined.");
-        var video = store.Video(request.VideoId);
-        var source = store.Get(request.SourceId);
-        return new(request, video, source, Interval.Resolve(request.VideoRange, video.DurationUs),
-            Interval.Resolve(request.SourceRange, source.DurationUs));
+        request.Video.RequireVideo();
+        return new(request.Algorithm, request.Video, request.Source, Interval.Resolve(request.VideoRange, request.Video.Info.DurationUs),
+            Interval.Resolve(request.SourceRange, request.Source.Info.DurationUs));
     }
 
-    private async Task<List<Spectrum>> Decode(MediaInfo media, Interval range, Action<double> progress, CancellationToken token)
+    private async Task<List<Spectrum>> Decode(LocalMedia media, Interval range, Action<double> progress, CancellationToken token)
     {
         List<Spectrum> frames = [];
         await tools.Run(false, ["-nostdin", "-v", "error", "-xerror", "-copyts", "-start_at_zero", "-ss", MediaTools.Seconds(range.StartUs),
-            .. MediaTools.Input(store.Input(media.Id)), "-map", $"0:{media.AudioIndex}", "-af", Mixer.Clip(range, Spectrogram.Rate),
+            .. MediaTools.Input(media.Path), "-map", $"0:{media.Info.AudioIndex}", "-af", Mixer.Clip(range, Spectrogram.Rate),
             "-ac", "1", "-f", "s16le", "pipe:1"], async stream =>
             frames = await new Spectrogram().Read(stream, range.DurationUs, progress, token), token);
         return frames;
@@ -30,7 +29,7 @@ internal sealed class AlignmentService(MediaStore store, MediaTools tools)
         var source = await Decode(input.Source, input.SongRange, p => progress((int)(10 * p)), token);
         var video = await Decode(input.Video, input.SearchRange, p => progress(10 + (int)(30 * p)), token);
         var windows = Matchers.Windows(source.Count);
-        var algorithm = input.Request.Algorithm;
+        var algorithm = input.Algorithm;
         var runs = new List<Task<List<Evidence>>>();
         int[] percents = new int[2];
         void Report(int index, double value)
@@ -43,7 +42,7 @@ internal sealed class AlignmentService(MediaStore store, MediaTools tools)
         var evidence = await Task.WhenAll(runs);
         progress(90);
         var candidates = Rank(input, source, video, evidence.SelectMany(batch => batch), token);
-        return new(input.Request, input.SearchRange, input.SongRange, candidates, candidates.FirstOrDefault()?.Id,
+        return new(input.SearchRange, input.SongRange, candidates, candidates.FirstOrDefault()?.Id,
             candidates.Length == 0 ? "No reliable match. Adjust the video search range or check the song version." : null);
     }
 
@@ -137,6 +136,6 @@ internal sealed class AlignmentService(MediaStore store, MediaTools tools)
         double score = (full ? 55 : 0) + 32 * fraction + 2 * regions + 7 * hits.Average(h => h.Strength) - (review ? 4 : 0);
         return new(Guid.NewGuid(), position, Math.Round(score, 2), coverage.ToArray(), matched, duration, tail,
             review ? "needsReview" : full ? "complete" : "partial", drift, algorithms,
-            position >= 0 && position <= input.Video.DurationUs - duration);
+            position >= 0 && position <= input.Video.Info.DurationUs - duration);
     }
 }
