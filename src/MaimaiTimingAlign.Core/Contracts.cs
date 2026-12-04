@@ -27,7 +27,11 @@ public sealed record MediaInfo(Guid Id, string Name, long DurationUs, long Times
     int AudioIndex, int? VideoIndex, MediaStream[] Streams, string ContentType = "application/octet-stream");
 public sealed record Candidate(Guid Id, long VideoStartUs, double Score, Interval[] SourceCoverage,
     long MatchedUs, long SourceDurationUs, bool TailMatched, string Status, long? EarlyLateDifferenceUs,
-    string[] Algorithms, bool FitsVideo);
+    string[] Algorithms, bool FitsVideo)
+{
+    public string? CoverageStatus { get; init; }
+    public string[] ReviewReasons { get; init; } = [];
+}
 public sealed record AnalysisResult(Interval VideoRange, Interval SourceRange,
     Candidate[] Candidates, Guid? SelectedCandidateId, string? Diagnostic);
 

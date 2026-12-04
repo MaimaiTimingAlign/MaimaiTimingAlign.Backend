@@ -3,7 +3,7 @@ using System.Numerics;
 
 namespace MaimaiTimingAlign.Core;
 
-internal readonly record struct Spectrum(Vector4 Low, Vector4 Mid, Vector4 High, byte Peak1, byte Peak2, float Onset)
+internal readonly record struct Spectrum(Vector4 Low, Vector4 Mid, Vector4 High, byte Peak1, byte Peak2, float Onset, ulong Contrast)
 {
     public float Similarity(in Spectrum other) => Vector4.Dot(Low, other.Low) + Vector4.Dot(Mid, other.Mid) + Vector4.Dot(High, other.High);
 }
@@ -19,6 +19,7 @@ internal sealed class Spectrogram
     private readonly float[] average = new float[12];
     private readonly float[] previous = new float[12];
     private float onsetAverage;
+    private readonly float[] contrastAverage = new float[64];
     private static readonly int[] Edges = [4, 7, 10, 14, 20, 28, 39, 54, 74, 101, 138, 188, 255];
 
     public Spectrogram()
@@ -100,6 +101,28 @@ internal sealed class Spectrogram
         // from the chart audio. Limit the influence of isolated loud cabinet sounds.
         onsetAverage += 0.02f * (flux - onsetAverage);
         float onset = Math.Min(4, flux / Math.Max(0.25f, onsetAverage));
-        return new(low, mid, high, (byte)best, (byte)next, onset);
+        return new(low, mid, high, (byte)best, (byte)next, onset, Contrast(first));
+    }
+
+    // A button strike raises many adjacent bins together. Subtract their local mean
+    // in log power, then remove persistent coloration from the cabinet and microphone.
+    private ulong Contrast(bool first)
+    {
+        Span<float> logPower = stackalloc float[72];
+        for (int i = 0; i < logPower.Length; i++) logPower[i] = MathF.Log(power[8 + i] + 1e-7f);
+        float sum = 0;
+        for (int i = 0; i < 8; i++) sum += logPower[i];
+        ulong bits = 0;
+        for (int i = 0; i < contrastAverage.Length; i++)
+        {
+            sum += logPower[i + 8];
+            float contrast = logPower[i + 4] - sum / 9;
+            sum -= logPower[i];
+            if (first) contrastAverage[i] = contrast;
+            float change = contrast - contrastAverage[i];
+            contrastAverage[i] += 0.05f * change;
+            if (change > 0) bits |= 1UL << i;
+        }
+        return bits;
     }
 }

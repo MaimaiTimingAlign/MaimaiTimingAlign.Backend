@@ -4,12 +4,13 @@ namespace MaimaiTimingAlign.Core;
 
 internal static class RhythmMatcher
 {
-    public static Evidence[][] Match(List<Spectrum> source, List<Spectrum> video, Action<double> progress, CancellationToken token)
+    public static (Evidence[][] Matches, bool OnsetOnly) Match(List<Spectrum> source, List<Spectrum> video,
+        Action<double> progress, CancellationToken token)
     {
         // Independent 3–8 second passages distinguish a chart pattern from a single burst of taps.
         int width = Math.Min(800, Math.Min(source.Count, video.Count) / 3);
         width -= width % Vector<float>.Count;
-        if (width < 300) return [];
+        if (width < 300) return ([], false);
         int count = Math.Min(16, source.Count / width);
         var windows = new Window[count];
         var live = video.Select(frame => frame.Onset).ToArray();
@@ -62,6 +63,7 @@ internal static class RhythmMatcher
         // Repeated beats produce several plausible lags. Use the residual band agreement
         // to resolve them, and abstain if another beat position explains the audio as well.
         var peaks = new List<(float Strength, Evidence[] Hits)>();
+        int strongestOnsetOffset = 0;
         for (int peak = 0; peak < 32; peak++)
         {
             token.ThrowIfCancellationRequested();
@@ -69,6 +71,7 @@ internal static class RhythmMatcher
             if (total < count * 0.10f) break;
             int index = Array.IndexOf(totals, total);
             int offset = index - origin;
+            if (peak == 0) strongestOnsetOffset = offset;
             var hits = new List<Evidence>();
             float score = 0;
             int compared = 0;
@@ -87,9 +90,7 @@ internal static class RhythmMatcher
                 compared++;
                 if (rhythm < 0.10f || strength < 0.16f) continue;
                 // Measure each passage's own peak for placement and drift reporting.
-                int local = at;
-                for (int i = Math.Max(0, at - 4); i <= Math.Min(inverseNorm.Length - 1, at + 4); i++)
-                    if (correlations[n][i] > correlations[n][local]) local = i;
+                int local = LocalPeak(correlations[n], at);
                 hits.Add(new(w, local - w.Start, Math.Clamp(strength, 0, 1), "rhythm"));
             }
             // A repeated pattern must not win solely because a selection boundary
@@ -102,15 +103,70 @@ internal static class RhythmMatcher
         // A nearby cabinet or a repeated passage can supply a second distinct match.
         // Keep both for review if the group stands out from ordinary beat aliases.
         var ranked = peaks.OrderByDescending(p => p.Strength).ToArray();
-        if (ranked.Length == 0) return [];
+        if (ranked.Length == 0) return ([], false);
         float margin = Math.Max(0.02f, 0.08f * ranked[0].Strength);
         for (int i = 0; i < Math.Min(3, ranked.Length); i++)
         {
             if (ranked[i].Strength < 0.16f || ranked[i].Hits.Length < 3 || ranked[0].Strength - ranked[i].Strength >= margin) break;
             if (i + 1 == ranked.Length || ranked[i].Strength - ranked[i + 1].Strength >= margin)
-                return ranked.Take(i + 1).Select(p => p.Hits).ToArray();
+                return (ranked.Take(i + 1).Select(p => p.Hits).ToArray(), false);
         }
-        return [];
+        var onsets = MatchOnsets(windows, correlations, strongestOnsetOffset, token);
+        return onsets.Length > 0 ? ([onsets], true) : ([], false);
+    }
+
+    private static Evidence[] MatchOnsets(Window[] windows, float[][] correlations, int offset, CancellationToken token)
+    {
+        // Chart hits and cabinet buttons can share their timing even when their spectra differ.
+        // Use the strongest accumulated onset correlation, then challenge it at every other lag.
+        var hits = new List<Evidence>();
+        int length = correlations[0].Length, compared = 0;
+        float total = 0;
+        for (int n = 0; n < windows.Length; n++)
+        {
+            var w = windows[n];
+            int at = w.Start + offset;
+            if ((uint)at >= (uint)length) continue;
+            float rhythm = correlations[n][at];
+            total += rhythm;
+            compared++;
+            if (rhythm < 0.16f) continue;
+            int local = LocalPeak(correlations[n], at);
+            hits.Add(new(w, local - w.Start, rhythm, "rhythm"));
+        }
+        if (hits.Count < Math.Max(3, (compared + 1) / 2) || total < 0.20f * compared) return [];
+
+        for (int other = -windows[^1].Start; other < length - windows[0].Start; other++)
+        {
+            if ((other & 1023) == 0) token.ThrowIfCancellationRequested();
+            if (Math.Abs(other - offset) <= 10) continue;
+            float otherTotal = 0, difference = 0;
+            int shared = 0;
+            for (int n = 0; n < windows.Length; n++)
+            {
+                int start = windows[n].Start;
+                if ((uint)(start + other) >= (uint)length) continue;
+                float rival = correlations[n][start + other];
+                otherTotal += rival;
+                if ((uint)(start + offset) >= (uint)length) continue;
+                difference += correlations[n][start + offset] - rival;
+                shared++;
+            }
+            // On comparable overlaps, an extra window at the selection edge must not
+            // break a tie between identical beats. Distant repeats compete by total support.
+            bool comparable = shared >= 3 && shared >= 0.7f * compared;
+            float gap = comparable ? difference : total - otherTotal;
+            if (gap < 0.06f * MathF.Sqrt(comparable ? shared : compared)) return [];
+        }
+        return hits.ToArray();
+    }
+
+    private static int LocalPeak(float[] scores, int at)
+    {
+        int local = at;
+        for (int i = Math.Max(0, at - 4); i <= Math.Min(scores.Length - 1, at + 4); i++)
+            if (scores[i] > scores[local]) local = i;
+        return local;
     }
 
     private static float Dot(float[] template, float[] values, int start)
