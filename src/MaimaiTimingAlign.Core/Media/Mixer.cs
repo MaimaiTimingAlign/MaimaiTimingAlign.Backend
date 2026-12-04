@@ -13,12 +13,14 @@ internal sealed class Mixer(MediaTools tools)
         var source = mix.Source;
         video.RequireVideo();
         var range = Interval.Resolve(mix.SourceRange, source.Info.DurationUs);
-        if (mix.VideoStartUs < 0 || mix.VideoStartUs > video.Info.DurationUs - range.DurationUs)
-            throw new MediaException("The entire source selection must fit in the recording. Adjust the position or selection.");
+        if (!range.CanPlaceAt(mix.VideoStartUs, video.Info.DurationUs))
+            throw new MediaException("The source must overlap the recording and end within it. Adjust the position or selection.");
+        range = range.TrimBeforeRecording(mix.VideoStartUs);
+        long start = Math.Max(0, mix.VideoStartUs);
         if (!double.IsFinite(mix.LiveGain) || !double.IsFinite(mix.SourceGain) ||
             mix.LiveGain is < 0 or > 16 || mix.SourceGain is < 0 or > 16)
             throw new MediaException("Gains must be linear factors between 0 (mute) and 16.");
-        return new(video, source, range, new(mix.VideoStartUs, mix.VideoStartUs + range.DurationUs), mix.LiveGain, mix.SourceGain);
+        return new(video, source, range, new(start, start + range.DurationUs), mix.LiveGain, mix.SourceGain);
     }
 
     public static Interval PreviewWindow(Placement p, string checkpoint, long? startUs, long durationUs)

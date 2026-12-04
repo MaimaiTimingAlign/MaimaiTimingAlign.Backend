@@ -6,6 +6,12 @@ public sealed record Interval(long StartUs, long EndUs)
 {
     public long DurationUs => EndUs - StartUs;
 
+    public bool CanPlaceAt(long videoStartUs, long videoDurationUs) =>
+        videoStartUs > -DurationUs && videoStartUs <= videoDurationUs - DurationUs;
+
+    public Interval TrimBeforeRecording(long videoStartUs) => videoStartUs >= 0 ? this
+        : new(videoStartUs <= -DurationUs ? EndUs : StartUs - videoStartUs, EndUs);
+
     public static Interval Resolve(Selection? selection, long durationUs)
     {
         var range = new Interval(selection?.StartUs ?? 0, selection?.EndUs ?? durationUs);

@@ -42,6 +42,13 @@ internal sealed class AlignmentService(MediaTools tools)
         var evidence = await Task.WhenAll(runs);
         progress(90);
         var candidates = Rank(input, source, video, evidence.SelectMany(batch => batch), token);
+        if (candidates.Length == 0 && algorithm == "combined")
+        {
+            var alternatives = RhythmMatcher.Match(source, video, p => progress(90 + (int)(9 * p)), token);
+            candidates = alternatives.Select(hits => Score(input, hits, ["rhythm"])).OfType<Candidate>()
+                .OrderByDescending(c => c.Score).ToArray();
+            if (candidates.Any(c => c.FitsVideo)) candidates = candidates.Where(c => c.FitsVideo).ToArray();
+        }
         return new(input.SearchRange, input.SongRange, candidates, candidates.FirstOrDefault()?.Id,
             candidates.Length == 0 ? "No reliable match. Adjust the video search range or check the song version." : null);
     }
@@ -131,11 +138,11 @@ internal sealed class AlignmentService(MediaTools tools)
         int[] early = hits.Where(h => h.Window.Start * Spectrogram.HopUs < duration / 3).Select(h => h.Offset).ToArray();
         int[] late = hits.Where(h => (h.Window.Start + h.Window.Length) * Spectrogram.HopUs > duration * 2 / 3).Select(h => h.Offset).ToArray();
         long? drift = early.Length > 0 && late.Length > 0 ? (Median(late) - Median(early)) * Spectrogram.HopUs : null;
-        bool review = Math.Abs(drift ?? 0) >= 60_000 || Median(hits.Select(h => Math.Abs(h.Offset - offset))) >= 5;
+        bool review = algorithms.Contains("rhythm") || Math.Abs(drift ?? 0) >= 60_000 || Median(hits.Select(h => Math.Abs(h.Offset - offset))) >= 5;
         int regions = (head ? 1 : 0) + (middle ? 1 : 0) + (tail ? 1 : 0);
         double score = (full ? 55 : 0) + 32 * fraction + 2 * regions + 7 * hits.Average(h => h.Strength) - (review ? 4 : 0);
         return new(Guid.NewGuid(), position, Math.Round(score, 2), coverage.ToArray(), matched, duration, tail,
             review ? "needsReview" : full ? "complete" : "partial", drift, algorithms,
-            position >= 0 && position <= input.Video.Info.DurationUs - duration);
+            source.CanPlaceAt(position, input.Video.Info.DurationUs));
     }
 }

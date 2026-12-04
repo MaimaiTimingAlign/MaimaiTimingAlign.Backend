@@ -3,7 +3,7 @@ using System.Numerics;
 
 namespace MaimaiTimingAlign.Core;
 
-internal readonly record struct Spectrum(Vector4 Low, Vector4 Mid, Vector4 High, byte Peak1, byte Peak2)
+internal readonly record struct Spectrum(Vector4 Low, Vector4 Mid, Vector4 High, byte Peak1, byte Peak2, float Onset)
 {
     public float Similarity(in Spectrum other) => Vector4.Dot(Low, other.Low) + Vector4.Dot(Mid, other.Mid) + Vector4.Dot(High, other.High);
 }
@@ -17,6 +17,8 @@ internal sealed class Spectrogram
     private readonly float[] cosine = new float[Size / 2], sine = new float[Size / 2];
     private readonly int[] reversed = new int[Size];
     private readonly float[] average = new float[12];
+    private readonly float[] previous = new float[12];
+    private float onsetAverage;
     private static readonly int[] Edges = [4, 7, 10, 14, 20, 28, 39, 54, 74, 101, 138, 188, 255];
 
     public Spectrogram()
@@ -68,12 +70,14 @@ internal sealed class Spectrogram
         }
         for (int i = 0; i < power.Length; i++) power[i] = real[i] * real[i] + imaginary[i] * imaginary[i];
         Span<float> bands = stackalloc float[12];
-        float mean = 0;
+        float mean = 0, flux = 0;
         for (int band = 0; band < bands.Length; band++)
         {
             float sum = 0;
             for (int k = Edges[band]; k < Edges[band + 1]; k++) sum += power[k];
             var energy = MathF.Log(0.001f + sum / (Edges[band + 1] - Edges[band]));
+            if (!first) flux += Math.Max(0, energy - previous[band]);
+            previous[band] = energy;
             if (first) average[band] = energy;
             bands[band] = energy - average[band];
             average[band] += 0.025f * bands[band];
@@ -92,6 +96,10 @@ internal sealed class Spectrogram
             if (best == 0 || power[k] > power[best]) { next = best; best = k; }
             else if (next == 0 || power[k] > power[next]) next = k;
         }
-        return new(low, mid, high, (byte)best, (byte)next);
+        // Positive spectral flux retains button attacks even when their timbre differs
+        // from the chart audio. Limit the influence of isolated loud cabinet sounds.
+        onsetAverage += 0.02f * (flux - onsetAverage);
+        float onset = Math.Min(4, flux / Math.Max(0.25f, onsetAverage));
+        return new(low, mid, high, (byte)best, (byte)next, onset);
     }
 }
